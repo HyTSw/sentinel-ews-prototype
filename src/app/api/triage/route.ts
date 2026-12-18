@@ -1,6 +1,62 @@
 import { NextResponse } from "next/server";
 import { GoogleGenAI } from "@google/genai";
 
+const MODEL_CANDIDATES = [
+  "gemini-3.5-flash-lite",
+  "gemini-2.5-flash",
+];
+
+function isRetryableError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return (
+    message.includes("503") ||
+    message.includes("429") ||
+    message.includes("UNAVAILABLE") ||
+    message.includes("high demand") ||
+    message.includes("overloaded") ||
+    message.includes("RESOURCE_EXHAUSTED")
+  );
+}
+
+async function generateWithRetryAndFallback(
+  ai: GoogleGenAI,
+  prompt: string,
+  retriesPerModel = 2,
+  baseDelayMs = 1500
+) {
+  let lastError: unknown;
+
+  for (const model of MODEL_CANDIDATES) {
+    for (let attempt = 0; attempt <= retriesPerModel; attempt++) {
+      try {
+        return await ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            responseMimeType: "application/json",
+          },
+        });
+      } catch (err: unknown) {
+        lastError = err;
+        if (!isRetryableError(err)) {
+          throw err; // Non-transient error (e.g., invalid key) — fail immediately
+        }
+        if (attempt < retriesPerModel) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, baseDelayMs * (attempt + 1))
+          );
+        } else {
+          console.warn(
+            `EWS Triage: ${model} exhausted retries, trying next fallback model...`
+          );
+        }
+      }
+    }
+  }
+
+  throw lastError;
+}
+
 export async function POST(req: Request) {
   try {
     const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -47,13 +103,7 @@ Analyze the following corporate borrower data and return ONLY a valid JSON objec
 Borrower Record:
 ${JSON.stringify(borrowerInput, null, 2)}`;
 
-    const response = await ai.models.generateContent({
-      model: "gemini-3.5-flash-lite",
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-      },
-    });
+    const response = await generateWithRetryAndFallback(ai, prompt);
 
     const rawText = response.text || "";
     const cleanedJson = rawText.replace(/```json|```/g, "").trim();
